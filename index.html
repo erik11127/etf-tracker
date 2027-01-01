@@ -325,7 +325,7 @@
     <div class="header">
       <div>
         <h1>ETF Tracker</h1>
-        <div class="sub" id="backupStatus">Lokal gespeichert · Sync auf Knopfdruck</div>
+        <div class="sub" id="backupStatus">Lokal gespeichert · Auto-Sync aktiv bei offenem Markt</div>
       </div>
       <div class="market-pill" id="marketPill">
         <span class="dot" id="marketDot"></span>
@@ -428,6 +428,7 @@
     let items = loadItems();
     let syncInFlight = false;
     let pollCounter = 0;
+    let liveMarketStatus = null; // { open, label, updatedAt }
 
     function loadItems() {
       try {
@@ -447,10 +448,23 @@
       return new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" }).format(n || 0);
     }
 
-    function isMarketOpenNow() {
+    function isHoliday(dateStr) {
+      const fixedHolidays = new Set([
+        "01-01", // Neujahr
+        "05-01", // Tag der Arbeit
+        "10-03", // Tag der Deutschen Einheit
+        "12-25", // 1. Weihnachtstag
+        "12-26"  // 2. Weihnachtstag
+      ]);
+      return fixedHolidays.has(dateStr.slice(5));
+    }
+
+    function getFallbackMarketStatus() {
       const now = new Date();
+      const berlinDate = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin" }).format(now);
       const day = now.getDay();
       if (day === 0 || day === 6) return { open: false, label: "Markt geschlossen (WE)" };
+      if (isHoliday(berlinDate)) return { open: false, label: "Markt geschlossen (Feiertag)" };
 
       const parts = new Intl.DateTimeFormat("de-DE", {
         timeZone: "Europe/Berlin",
@@ -458,15 +472,18 @@
         minute: "2-digit",
         hour12: false
       }).formatToParts(now);
-      const h = Number(parts.find(p => p.type === "hour")?.value || 0);
-      const m = Number(parts.find(p => p.type === "minute")?.value || 0);
-      const mins = h * 60 + m;
+      const mins = Number(parts.find(p => p.type === "hour")?.value || 0) * 60
+                 + Number(parts.find(p => p.type === "minute")?.value || 0);
 
       const open = mins >= 8 * 60 && mins <= 22 * 60;
-      return {
-        open,
-        label: open ? "Markt offen · Live" : "Markt geschlossen"
-      };
+      return { open, label: open ? "Markt offen (Zeit-Check)" : "Markt geschlossen" };
+    }
+
+    function isMarketOpenNow() {
+      if (liveMarketStatus && Date.now() - liveMarketStatus.updatedAt < 5 * 60 * 1000) {
+        return liveMarketStatus;
+      }
+      return getFallbackMarketStatus();
     }
 
     function buildCandidates(rawTicker, venue) {
@@ -483,38 +500,54 @@
       return list;
     }
 
+    async function fetchWithTimeout(url, ms = 2500) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), ms);
+      try {
+        return await fetch(url, { signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     async function fetchQuote(rawTicker, venue) {
       const candidates = buildCandidates(rawTicker, venue);
-      const hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
-      const proxies = [
-        (u) => u,
-        (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
-        (u) => `https://corsproxy.io/?${encodeURIComponent(u)}`
+      const endpoints = [
+        (sym) => `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`,
+        (sym) => `https://api.allorigins.win/raw?url=${encodeURIComponent(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`)}`,
+        (sym) => `https://corsproxy.io/?${encodeURIComponent(`https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`)}`
       ];
 
       for (const sym of candidates) {
-        for (const host of hosts) {
-          const targetUrl = `https://${host}/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`;
+        for (const makeUrl of endpoints) {
+          try {
+            const res = await fetchWithTimeout(makeUrl(sym), 2500);
+            if (!res.ok) continue;
+            const data = await res.json();
+            const meta = data?.chart?.result?.[0]?.meta;
+            const price = Number(meta?.regularMarketPrice);
 
-          for (const makeUrl of proxies) {
-            try {
-              const res = await fetch(makeUrl(targetUrl));
-              if (!res.ok) continue;
-              const data = await res.json();
-              const meta = data?.chart?.result?.[0]?.meta;
-              const price = Number(meta?.regularMarketPrice);
+            if (Number.isFinite(price) && price > 0) {
+              const marketState = String(meta?.marketState || "").toUpperCase();
+              const marketTimeMs = Number(meta?.regularMarketTime || 0) * 1000;
+              const isFresh = marketTimeMs > 0 && (Date.now() - marketTimeMs) < 15 * 60 * 1000;
+              const isOpen = marketState === "REGULAR" && isFresh;
 
-              if (Number.isFinite(price) && price > 0) {
-                return {
-                  symbol: sym,
-                  name: meta?.longName || meta?.shortName || rawTicker.toUpperCase(),
-                  price,
-                  currency: meta?.currency || "EUR"
-                };
-              }
-            } catch {
-              // Nächsten Proxy / Host / Ticker testen
+              liveMarketStatus = {
+                open: isOpen,
+                label: isOpen ? "Markt offen · Live" : "Markt geschlossen",
+                updatedAt: Date.now()
+              };
+
+              return {
+                symbol: sym,
+                name: meta?.longName || meta?.shortName || rawTicker.toUpperCase(),
+                price,
+                currency: meta?.currency || "EUR"
+              };
             }
+          } catch {
+            // Nächsten Endpunkt testen
           }
         }
       }
@@ -531,6 +564,7 @@
       }
       status.textContent = "Suche Name & Kurs…";
       const quote = await fetchQuote(ticker, venue);
+      tickMarketLoop();
       if (!quote) {
         status.textContent = "Kein Live-Treffer im Browser (CORS/Ticker). Du kannst Kurs & Name auch manuell setzen.";
         return;
@@ -542,8 +576,12 @@
 
     async function refreshAllPrices(force = false) {
       if (syncInFlight || !items.length) return;
-      const market = isMarketOpenNow();
-      if (!force && !market.open) return;
+      const fallback = getFallbackMarketStatus();
+      if (!force && !fallback.open) {
+        liveMarketStatus = { open: false, label: fallback.label, updatedAt: Date.now() };
+        tickMarketLoop();
+        return;
+      }
 
       syncInFlight = true;
       const statusEl = document.getElementById("backupStatus");
@@ -565,6 +603,7 @@
       localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
       syncInFlight = false;
       render();
+      tickMarketLoop();
       statusEl.textContent = updated
         ? `Live-Sync: ${updated}/${items.length} aktualisiert (${new Date().toLocaleTimeString("de-DE")})`
         : "Sync-Hinweis: Browser-API blockiert ggf. direkten Abruf";
@@ -683,6 +722,7 @@
       ["ticker", "name", "shares", "buyPrice", "currentPrice"].forEach(id => (document.getElementById(id).value = ""));
       saveItems();
       closeModals();
+      tickMarketLoop();
     }
 
     function deleteItem(idx) {
@@ -743,13 +783,21 @@
       text.textContent = market.label;
 
       pollCounter++;
-      if (market.open && pollCounter % 120 === 0) {
+      if (
+        market.open &&
+        document.visibilityState === "visible" &&
+        !syncInFlight &&
+        pollCounter % 10 === 0
+      ) {
         refreshAllPrices(false);
       }
     }
 
     render();
     tickMarketLoop();
+    if (items.length && getFallbackMarketStatus().open) {
+      refreshAllPrices(false);
+    }
     setInterval(tickMarketLoop, 1000);
   </script>
 </body>
