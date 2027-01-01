@@ -428,7 +428,7 @@
     let items = loadItems();
     let syncInFlight = false;
     let pollCounter = 0;
-    let liveMarketStatus = null; // { open, label, updatedAt }
+    let liveMarketStatus = null;
 
     function loadItems() {
       try {
@@ -487,20 +487,37 @@
     }
 
     function buildCandidates(rawTicker, venue) {
-      const t = rawTicker.trim().toUpperCase();
+      const t = rawTicker.trim().toUpperCase().replace(/\s+/g, "");
       if (!t) return [];
       const list = [t];
       if (!t.includes(".")) {
         const suf = VENUE_SUFFIX[venue] ?? "";
-        if (suf) list.push(t + suf);
-        for (const s of [".DE", ".F", ".L", ".SW", ".PA"]) {
+        if (suf && !list.includes(t + suf)) list.push(t + suf);
+        for (const s of [".DE", ".F", ".AS", ".L", ".SW", ".PA", ".MI", ".TG"]) {
           if (!list.includes(t + s)) list.push(t + s);
         }
       }
       return list;
     }
 
-    async function fetchWithTimeout(url, ms = 2500) {
+    function buildStooqCandidates(rawTicker, venue) {
+      const base = rawTicker.trim().toLowerCase().split(".")[0];
+      if (!base) return [];
+      const map = {
+        "Xetra": ["de", "f"],
+        "Frankfurt": ["f", "de"],
+        "Tradegate": ["de", "f"],
+        "Euronext": ["nl", "fr", "be"],
+        "LSE": ["uk"],
+        "SIX": ["ch"],
+        "NYSE": ["us"],
+        "NASDAQ": ["us"]
+      };
+      const suffixes = map[venue] || ["de", "us", "uk", "nl"];
+      return suffixes.map(s => `${base}.${s}`);
+    }
+
+    async function fetchWithTimeout(url, ms = 4500) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), ms);
       try {
@@ -510,20 +527,71 @@
       }
     }
 
+    async function fetchJsonSafe(url, timeoutMs = 4500) {
+      const res = await fetchWithTimeout(url, timeoutMs);
+      if (!res.ok) return null;
+      const raw = await res.text();
+      try {
+        return JSON.parse(raw);
+      } catch {
+        const match = raw.match(/\{[\s\S]*\}/);
+        if (!match) return null;
+        try {
+          return JSON.parse(match[0]);
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    async function fetchStooqQuote(rawTicker, venue) {
+      const candidates = buildStooqCandidates(rawTicker, venue);
+      for (const sym of candidates) {
+        const target = `https://stooq.com/q/l/?s=${encodeURIComponent(sym)}&f=sd2t2ohlcvn&h&e=csv`;
+        const urls = [
+          `https://corsproxy.io/?${encodeURIComponent(target)}`,
+          `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`
+        ];
+        for (const url of urls) {
+          try {
+            const res = await fetchWithTimeout(url, 4500);
+            if (!res.ok) continue;
+            const text = await res.text();
+            const lines = text.trim().split(/\r?\n/);
+            if (lines.length < 2) continue;
+            const cols = lines[1].split(",");
+            const close = Number(cols[6]);
+            const name = (cols[8] || "").trim();
+            if (Number.isFinite(close) && close > 0 && cols[6] !== "N/D") {
+              return {
+                symbol: sym.toUpperCase(),
+                name: name || rawTicker.toUpperCase(),
+                price: close,
+                currency: sym.endsWith(".us") ? "USD" : "EUR"
+              };
+            }
+          } catch {
+            // Nächsten Proxy testen
+          }
+        }
+      }
+      return null;
+    }
+
     async function fetchQuote(rawTicker, venue) {
       const candidates = buildCandidates(rawTicker, venue);
-      const endpoints = [
-        (sym) => `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`,
-        (sym) => `https://api.allorigins.win/raw?url=${encodeURIComponent(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`)}`,
-        (sym) => `https://corsproxy.io/?${encodeURIComponent(`https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`)}`
+      const proxyBuilders = [
+        (target) => `https://corsproxy.io/?${encodeURIComponent(target)}`,
+        (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`,
+        (target) => `https://api.allorigins.win/get?url=${encodeURIComponent(target)}`
       ];
 
       for (const sym of candidates) {
-        for (const makeUrl of endpoints) {
+        const target = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`;
+        for (const buildProxy of proxyBuilders) {
           try {
-            const res = await fetchWithTimeout(makeUrl(sym), 2500);
-            if (!res.ok) continue;
-            const data = await res.json();
+            const payload = await fetchJsonSafe(buildProxy(target), 4500);
+            const data = payload?.contents ? JSON.parse(payload.contents) : payload;
             const meta = data?.chart?.result?.[0]?.meta;
             const price = Number(meta?.regularMarketPrice);
 
@@ -547,11 +615,12 @@
               };
             }
           } catch {
-            // Nächsten Endpunkt testen
+            // Nächsten Proxy testen
           }
         }
       }
-      return null;
+
+      return await fetchStooqQuote(rawTicker, venue);
     }
 
     async function lookupTicker() {
@@ -566,7 +635,9 @@
       const quote = await fetchQuote(ticker, venue);
       tickMarketLoop();
       if (!quote) {
-        status.textContent = "Kein Live-Treffer im Browser (CORS/Ticker). Du kannst Kurs & Name auch manuell setzen.";
+        const nameInput = document.getElementById("name");
+        if (!nameInput.value.trim()) nameInput.value = ticker;
+        status.textContent = "Live-Suche gerade blockiert – Name ist gesetzt, Kurs oben eintragen und Speichern drücken.";
         return;
       }
       document.getElementById("name").value = quote.name;
