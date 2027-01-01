@@ -325,7 +325,7 @@
     <div class="header">
       <div>
         <h1>ETF Tracker</h1>
-        <div class="sub" id="backupStatus">Lokal gespeichert · Auto-Sync bereit</div>
+        <div class="sub" id="backupStatus">Lokal gespeichert · Sync auf Knopfdruck</div>
       </div>
       <div class="market-pill" id="marketPill">
         <span class="dot" id="marketDot"></span>
@@ -363,7 +363,7 @@
         <input id="ticker" placeholder="Code / Ticker (z. B. VWCE.DE, IWDA.AS, SPY)" autocapitalize="characters" />
         <button type="button" onclick="lookupTicker()">Auto-Laden</button>
       </div>
-      <div class="status-note" id="lookupStatus">Code eingeben – Name & Kurs werden automatisch gesucht.</div>
+      <div class="status-note" id="lookupStatus">Code eingeben – Name &amp; Kurs werden automatisch gesucht.</div>
 
       <input id="name" placeholder="Name (wird automatisch ausgefüllt)" />
       <select id="venue">
@@ -373,7 +373,7 @@
         <option value="Frankfurt">Frankfurt</option>
         <option value="Stuttgart">Stuttgart</option>
         <option value="München">München</option>
-        <option value="Lang & Schwarz">Lang &amp; Schwarz</option>
+        <option value="Lang &amp; Schwarz">Lang &amp; Schwarz</option>
         <option value="GETTEX">GETTEX</option>
         <option value="NYSE">NYSE</option>
         <option value="NASDAQ">NASDAQ</option>
@@ -449,7 +449,7 @@
 
     function isMarketOpenNow() {
       const now = new Date();
-      const day = now.getDay(); // 0=So, 6=Sa
+      const day = now.getDay();
       if (day === 0 || day === 6) return { open: false, label: "Markt geschlossen (WE)" };
 
       const parts = new Intl.DateTimeFormat("de-DE", {
@@ -462,7 +462,6 @@
       const m = Number(parts.find(p => p.type === "minute")?.value || 0);
       const mins = h * 60 + m;
 
-      // EU/Xetra ca. 09:00-17:30, US/Tradegate Abend bis 22:00 MEZ
       const open = mins >= 8 * 60 && mins <= 22 * 60;
       return {
         open,
@@ -486,21 +485,37 @@
 
     async function fetchQuote(rawTicker, venue) {
       const candidates = buildCandidates(rawTicker, venue);
+      const hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
+      const proxies = [
+        (u) => u,
+        (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
+        (u) => `https://corsproxy.io/?${encodeURIComponent(u)}`
+      ];
+
       for (const sym of candidates) {
-        try {
-          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`;
-          const res = await fetch(url);
-          if (!res.ok) continue;
-          const data = await res.json();
-          const meta = data?.chart?.result?.[0]?.meta;
-          const price = Number(meta?.regularMarketPrice);
-          if (Number.isFinite(price) && price > 0) {
-            const name = meta?.longName || meta?.shortName || rawTicker.toUpperCase();
-            const currency = meta?.currency || "EUR";
-            return { symbol: sym, name, price, currency };
+        for (const host of hosts) {
+          const targetUrl = `https://${host}/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`;
+
+          for (const makeUrl of proxies) {
+            try {
+              const res = await fetch(makeUrl(targetUrl));
+              if (!res.ok) continue;
+              const data = await res.json();
+              const meta = data?.chart?.result?.[0]?.meta;
+              const price = Number(meta?.regularMarketPrice);
+
+              if (Number.isFinite(price) && price > 0) {
+                return {
+                  symbol: sym,
+                  name: meta?.longName || meta?.shortName || rawTicker.toUpperCase(),
+                  price,
+                  currency: meta?.currency || "EUR"
+                };
+              }
+            } catch {
+              // Nächsten Proxy / Host / Ticker testen
+            }
           }
-        } catch {
-          // CORS/Netzwerk-Fallback auf nächsten Kandidaten
         }
       }
       return null;
@@ -728,7 +743,7 @@
       text.textContent = market.label;
 
       pollCounter++;
-      if (market.open && pollCounter % 15 === 0) {
+      if (market.open && pollCounter % 120 === 0) {
         refreshAllPrices(false);
       }
     }
@@ -736,7 +751,6 @@
     render();
     tickMarketLoop();
     setInterval(tickMarketLoop, 1000);
-    refreshAllPrices(true);
   </script>
 </body>
 </html>
